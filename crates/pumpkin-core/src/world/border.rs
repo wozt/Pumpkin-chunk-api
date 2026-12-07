@@ -23,7 +23,89 @@ pub struct Worldborder {
     pub buffer: f32,
 }
 
+/// Stable per-dimension state. Animated borders resume at their target diameter.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedBorder {
+    center_x: f64,
+    center_z: f64,
+    diameter: f64,
+    warning_blocks: i32,
+    warning_time: i32,
+    damage_per_block: f32,
+    buffer: f32,
+}
+
+impl SavedBorder {
+    fn valid(&self) -> bool {
+        self.center_x.is_finite() && self.center_x.abs() <= 29_999_984.0
+            && self.center_z.is_finite() && self.center_z.abs() <= 29_999_984.0
+            && self.diameter.is_finite() && (0.0..=59_999_970.0).contains(&self.diameter)
+            && self.warning_blocks >= 0 && self.warning_time >= 0
+            && self.damage_per_block.is_finite() && self.damage_per_block >= 0.0
+            && self.buffer.is_finite() && self.buffer >= 0.0
+    }
+}
+
 impl Worldborder {
+    /// Restore a per-dimension border, or use the configured startup defaults.
+    pub(super) fn restore(folder: &std::path::Path, cfg: pumpkin_config::world::WorldBorderConfig) -> Self {
+        let mut border = Self::new(
+            f64::from(cfg.center_x.clamp(-29_999_984, 29_999_984)),
+            f64::from(cfg.center_z.clamp(-29_999_984, 29_999_984)),
+            f64::from(cfg.diameter.min(59_999_970)), 0, 5, 300,
+        );
+        let path = folder.join("pumpkin_world_border.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<SavedBorder>(&bytes) {
+                Ok(saved) if saved.valid() => {
+                    if !cfg.override_on_start {
+                        border.center_x = saved.center_x;
+                        border.center_z = saved.center_z;
+                        border.old_diameter = saved.diameter;
+                        border.new_diameter = saved.diameter;
+                    }
+                    border.warning_blocks = saved.warning_blocks;
+                    border.warning_time = saved.warning_time;
+                    border.damage_per_block = saved.damage_per_block;
+                    border.buffer = saved.buffer;
+                }
+                _ => tracing::warn!("Invalid saved world border at {}", path.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => tracing::warn!("Cannot read world border {}: {e}", path.display()),
+        }
+        border
+    }
+
+    /// Write under the caller's border mutex, atomically replacing the sidecar.
+    pub(super) fn persist(&self, folder: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let saved = SavedBorder {
+            center_x: self.center_x, center_z: self.center_z, diameter: self.new_diameter,
+            warning_blocks: self.warning_blocks, warning_time: self.warning_time,
+            damage_per_block: self.damage_per_block, buffer: self.buffer,
+        };
+        if !saved.valid() { return Err("Invalid world border state".into()); }
+        std::fs::create_dir_all(folder)?;
+        let path = folder.join("pumpkin_world_border.json");
+        let tmp = folder.join("pumpkin_world_border.json.tmp");
+        let bytes = serde_json::to_vec_pretty(&saved)?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    fn persist_for_world(&self, world: &World) {
+        if let Err(e) = self.persist(&world.level.level_folder.dim_folder) {
+            tracing::warn!("Failed to save world border: {e}");
+        }
+    }
+
+
     #[must_use]
     pub const fn new(
         x: f64,
@@ -66,12 +148,14 @@ impl Worldborder {
         self.center_x = x;
         self.center_z = z;
 
+        self.persist_for_world(world);
         world.broadcast_packet_all(&CSetBorderCenter::new(self.center_x, self.center_z));
     }
 
     pub fn set_diameter(&mut self, world: &World, diameter: f64, speed: Option<i64>) {
         self.old_diameter = self.new_diameter;
         self.new_diameter = diameter;
+        self.persist_for_world(world);
 
         match speed {
             Some(speed) => {
@@ -122,6 +206,7 @@ impl Worldborder {
         self.warning_time = 15;
         self.damage_per_block = 0.2;
         self.buffer = 5.0;
+        self.persist_for_world(world);
 
         world.broadcast_packet_all(&CInitializeWorldBorder::new(
             self.center_x,
@@ -305,5 +390,29 @@ mod tests {
         assert!(border.is_within_bounds_aabb(&inside));
         assert!(!border.is_within_bounds_aabb(&crossing_max));
         assert!(!border.is_within_bounds_aabb(&outside_min));
+    }
+}
+
+#[cfg(test)]
+mod world_border_persistence_tests {
+    use super::*;
+    #[test]
+    fn saved_border_and_startup_override() {
+        let dir = std::env::temp_dir().join(format!("pumpkin-border-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_nanos()));
+        let mut cfg = pumpkin_config::world::WorldBorderConfig::default();
+        cfg.diameter = 10000;
+        let mut border = Worldborder::restore(&dir, cfg);
+        assert_eq!(border.new_diameter, 10000.0);
+        border.center_x = -42.5;
+        border.center_z = 17.25;
+        border.new_diameter = 8000.0;
+        border.persist(&dir).expect("save");
+        let restored = Worldborder::restore(&dir, cfg);
+        assert_eq!((restored.center_x, restored.center_z, restored.new_diameter), (-42.5, 17.25, 8000.0));
+        cfg.override_on_start = true;
+        let forced = Worldborder::restore(&dir, cfg);
+        assert_eq!((forced.center_x, forced.center_z, forced.new_diameter), (0.0, 0.0, 10000.0));
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 }

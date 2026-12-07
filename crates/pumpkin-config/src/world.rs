@@ -8,6 +8,10 @@ use crate::{chunk::ChunkConfig, lighting::LightingEngineConfig};
 #[derive(Deserialize, Serialize, Clone, toml_spanner::Toml)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct LevelConfig {
+    /// World border startup defaults and override policy.
+    #[serde(default)]
+    #[toml(default = Self::default().world_border)]
+    pub world_border: WorldBorderConfig,
     /// Configuration for chunk behaviour and management.
     #[toml(default = Self::default().chunk)]
     pub chunk: ChunkConfig,
@@ -24,6 +28,32 @@ pub struct LevelConfig {
     #[toml(default = Self::default().entity_islands)]
     pub entity_islands: EntityIslandsConfig,
     // TODO: More options
+}
+
+/// Startup policy for the world border. When override is false, saved per-dimension
+/// borders take precedence; these values are defaults for worlds without a saved border.
+#[derive(Deserialize, Serialize, Clone, Copy, toml_spanner::Toml)]
+#[serde(default)]
+#[toml(ignore_unknown_fields, recoverable)]
+pub struct WorldBorderConfig {
+    /// Force these settings at each server startup instead of restoring the saved border.
+    #[toml(default = Self::default().override_on_start)]
+    pub override_on_start: bool,
+    /// Initial center X coordinate, in blocks.
+    #[toml(default = Self::default().center_x)]
+    pub center_x: i32,
+    /// Initial center Z coordinate, in blocks.
+    #[toml(default = Self::default().center_z)]
+    pub center_z: i32,
+    /// Initial diameter, in blocks (not radius).
+    #[toml(default = Self::default().diameter)]
+    pub diameter: u32,
+}
+
+impl Default for WorldBorderConfig {
+    fn default() -> Self {
+        Self { override_on_start: false, center_x: 0, center_z: 0, diameter: 59_999_968 }
+    }
 }
 
 /// Safety margins for ticking entities in parallel islands. Lower values tick more entities in
@@ -85,6 +115,7 @@ const fn default_autosave_ticks() -> u64 {
 impl Default for LevelConfig {
     fn default() -> Self {
         Self {
+            world_border: WorldBorderConfig::default(),
             chunk: ChunkConfig::default(),
             lighting: LightingEngineConfig::default(),
             autosave_ticks: default_autosave_ticks(),

@@ -498,6 +498,11 @@ impl World {
         }
         chunk_loading.send_change();
         drop(chunk_loading);
+        let border_config = server.upgrade().map_or_else(
+            pumpkin_config::world::WorldBorderConfig::default,
+            |s| s.advanced_config.world.world_border,
+        );
+        let worldborder = Worldborder::restore(&level.level_folder.dim_folder, border_config);
 
         Self {
             uuid: Uuid::new_v4(),
@@ -508,14 +513,7 @@ impl World {
             entity_index: Arc::default(),
             island_schedule: std::sync::Mutex::default(),
             scoreboard: std::sync::Mutex::new(Scoreboard::default()),
-            worldborder: std::sync::Mutex::new(Worldborder::new(
-                0.0,
-                0.0,
-                5.999_996_8E7,
-                0,
-                5,
-                300,
-            )),
+            worldborder: std::sync::Mutex::new(worldborder),
             level_time: std::sync::Mutex::new(LevelTime::new()),
             dimension,
             weather: std::sync::Mutex::new(Weather::new()),
@@ -8451,6 +8449,12 @@ impl World {
     }
 
     pub async fn save(&self) {
+        {
+            let border = self.worldborder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(e) = border.persist(&self.level.level_folder.dim_folder) {
+                tracing::warn!("Failed to save world border: {e}");
+            }
+        }
         self.save_forced_chunks().await;
         let entities = self.entities.load_full();
         self.save_entities_by_chunk(&entities, self.level.live_entity_chunk_positions(), false)
