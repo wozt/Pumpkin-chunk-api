@@ -22,7 +22,7 @@ concurrency:
 jobs:
   prepare:
     if: github.repository == 'wozt/Pumpkin-chunk-api'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       base: ${{ steps.plan.outputs.base }}
       candidate: ${{ steps.plan.outputs.candidate }}
@@ -80,10 +80,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - runner: ubuntu-24.04
             asset: pumpkin-X64-Linux
             machine: Advanced Micro Devices X86-64
-          - runner: ubuntu-26.04-arm
+          - runner: ubuntu-24.04-arm
             asset: pumpkin-ARM64-Linux
             machine: AArch64
     runs-on: ${{ matrix.runner }}
@@ -189,7 +189,7 @@ jobs:
       (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' && inputs.publish == true) ||
        (github.event_name == 'schedule' && vars.PUMPKIN_AUTO_PUBLISH == 'true'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
