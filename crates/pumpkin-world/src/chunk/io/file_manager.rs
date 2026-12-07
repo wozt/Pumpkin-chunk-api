@@ -29,10 +29,29 @@ use crate::{
 
 use super::{FileIO, LoadedData, RegionFile, region_chunk_index, region_of, run_blocking};
 
+
+// 0037: dedicated bounded storage decoder, not the gameplay Rayon pool.
+async fn map_decode<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> Result<T, ChunkReadingError> {
+    type Work = Box<dyn FnOnce() + Send>;
+    static WORKER: std::sync::OnceLock<Result<std::sync::mpsc::SyncSender<Work>, String>> = std::sync::OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Work>(8);
+        std::thread::Builder::new().name("saved-world-map".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        }).map(|_| tx).map_err(|e| e.to_string())
+    }).as_ref().map_err(|e| ChunkReadingError::IoError(std::io::Error::other(e.clone())))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    worker.try_send(Box::new(move || { if !tx.is_closed() { let _ = tx.send(task()); } }))
+        .map_err(|_| ChunkReadingError::IoError(std::io::Error::other("saved-world decoder queue busy")))?;
+    rx.await.map_err(|_| ChunkReadingError::IoError(std::io::Error::other("saved-world decoder task failed")))
+}
+
 /// A region nobody touched for this long is closed, once its staged chunks are written.
 const REGION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(crate) trait PathFromLevelFolder {
+pub trait PathFromLevelFolder {
     fn file_path(folder: &LevelFolder, file_name: &str) -> PathBuf;
 }
 
@@ -373,6 +392,85 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
     }
 }
 
+/// Read a region's existing slot inventory using the same locks as normal chunk I/O.
+/// Includes pending saves and staged records; never adds a chunk loading ticket.
+impl<R, D> ChunkFileManager<R, D>
+where
+    R: RegionFile,
+    D: SingleChunkDataSerializer + PathFromLevelFolder,
+{
+
+    // Snapshot one slot under the native save lock. Release it before decoding.
+    // Never call fetch_chunks, change gameplay hashes, or deserialize ordinary NBT.
+    async fn saved_nbt(&self, folder: &LevelFolder, pos: Vector2<i32>) -> Result<Option<bytes::Bytes>, ChunkReadingError> {
+        let region = region_of(pos);
+        let index = region_chunk_index(pos);
+        let path = D::file_path(folder, &R::file_name(region));
+        let cached = self.regions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&region).cloned();
+        let entry = if let Some(entry) = cached { entry } else {
+            match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.is_file() => self.entry(region, path),
+                Ok(_) => return Err(ChunkReadingError::RegionIsInvalid),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(ChunkReadingError::IoError(e)),
+            }
+        };
+        let save = entry.save_lock.lock().await;
+        let pending = entry.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&index).cloned();
+        if let Some(chunk) = pending {
+            drop(save);
+            return map_decode(move || chunk.to_bytes().map(Some).map_err(|e| ChunkReadingError::IoError(std::io::Error::other(e.to_string())))).await?;
+        }
+        entry.open().await?;
+        let read_entry = entry.clone();
+        // The lock is owned by this future until the raw read finishes. If the
+        // host timeout cancels it, the state read guard still protects the read.
+        let raw = run_blocking(move || {
+            let state = read_entry.state().ok_or(ChunkReadingError::RegionIsInvalid)?;
+            let state = state.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.file.read_chunk(index)
+        }).await.map_err(|e| ChunkReadingError::IoError(std::io::Error::other(e)))??;
+        drop(save);
+        let Some(raw) = raw else { return Ok(None); };
+        map_decode(move || {
+            let nbt = R::decode_chunk(raw)?;
+            // Native PCHK is not standard NBT. Convert only this storage format.
+            if nbt.starts_with(b"PCHK") {
+                let chunk = D::from_bytes(&nbt, pos)?;
+                chunk.to_bytes().map(Some).map_err(|e| ChunkReadingError::IoError(std::io::Error::other(e.to_string())))
+            } else { Ok(Some(nbt)) }
+        }).await?
+    }
+
+    async fn saved_slots(&self, folder: &LevelFolder, region: Vector2<i32>) -> Result<Vec<u16>, ChunkReadingError> {
+        let path = D::file_path(folder, &R::file_name(region));
+        let cached = self.regions.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&region).cloned();
+        let entry = if let Some(entry) = cached {
+            entry
+        } else {
+            match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.is_file() => self.entry(region, path),
+                Ok(_) => return Err(ChunkReadingError::RegionIsInvalid),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(err) => return Err(ChunkReadingError::IoError(err)),
+            }
+        };
+        let _save = entry.save_lock.lock().await;
+        entry.open().await.map_err(|e| { tracing::warn!("saved-world region open {}: {e:?}", D::file_path(folder, &R::file_name(region)).display()); e })?;
+        let read_entry = entry.clone();
+        run_blocking(move || {
+            let pending = read_entry.pending.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = read_entry.state().ok_or(ChunkReadingError::RegionIsInvalid)?;
+            let state = state.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok((0..CHUNK_COUNT).filter(|index| pending.contains_key(index) || state.file.has_chunk(*index))
+                .map(|index| u16::try_from(index).expect("region slot fits u16")).collect())
+        }).await.map_err(|err| ChunkReadingError::IoError(std::io::Error::other(err)))?
+    }
+}
+
 impl<R, D> FileIO for ChunkFileManager<R, D>
 where
     R: RegionFile,
@@ -639,6 +737,36 @@ pub enum LevelFileIO<D> {
     Linear(ChunkFileManager<LinearV2File, D>),
     Anvil(ChunkFileManager<AnvilRegion, D>),
     Pump(ChunkFileManager<PumpFile, D>),
+}
+
+impl<D> LevelFileIO<D>
+where
+    D: SingleChunkDataSerializer + PathFromLevelFolder,
+{
+    /// Extension of the currently configured terrain storage format.
+    pub(crate) const fn saved_region_extension(&self) -> &'static str {
+        match self {
+            Self::Linear(_) => "linear",
+            Self::Anvil(_) => "mca",
+            Self::Pump(_) => "pump",
+        }
+    }
+
+    pub(crate) async fn saved_nbt(&self, folder: &LevelFolder, pos: Vector2<i32>) -> Result<Option<bytes::Bytes>, ChunkReadingError> {
+        match self {
+            Self::Linear(io) => io.saved_nbt(folder, pos).await,
+            Self::Anvil(io) => io.saved_nbt(folder, pos).await,
+            Self::Pump(io) => io.saved_nbt(folder, pos).await,
+        }
+    }
+
+    pub(crate) async fn saved_slots(&self, folder: &LevelFolder, region: Vector2<i32>) -> Result<Vec<u16>, ChunkReadingError> {
+        match self {
+            Self::Linear(io) => io.saved_slots(folder, region).await,
+            Self::Anvil(io) => io.saved_slots(folder, region).await,
+            Self::Pump(io) => io.saved_slots(folder, region).await,
+        }
+    }
 }
 
 impl<D> FileIO for LevelFileIO<D>
