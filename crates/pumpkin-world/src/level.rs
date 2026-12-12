@@ -47,18 +47,24 @@ use tokio::{
 use tokio_util::task::TaskTracker;
 
 // Bound requests to the vanilla world region range and reject non-canonical filenames.
-fn valid_saved_region(pos: Vector2<i32>) -> bool {
+const fn valid_saved_region(pos: Vector2<i32>) -> bool {
     pos.x.unsigned_abs() <= 58_594 && pos.y.unsigned_abs() <= 58_594
 }
 
 fn saved_region_position(name: &str, extension: &str) -> Option<Vector2<i32>> {
     let mut parts = name.split('.');
-    if parts.next()? != "r" { return None; }
+    if parts.next()? != "r" {
+        return None;
+    }
     let x = parts.next()?.parse::<i32>().ok()?;
     let z = parts.next()?.parse::<i32>().ok()?;
-    if parts.next()? != extension || parts.next().is_some() { return None; }
+    if parts.next()? != extension || parts.next().is_some() {
+        return None;
+    }
     let pos = Vector2::new(x, z);
-    if !valid_saved_region(pos) || name != format!("r.{x}.{z}.{extension}") { return None; }
+    if !valid_saved_region(pos) || name != format!("r.{x}.{z}.{extension}") {
+        return None;
+    }
     Some(pos)
 }
 
@@ -68,10 +74,27 @@ mod saved_region_inventory_tests {
 
     #[test]
     fn saved_region_names_are_canonical_and_format_specific() {
-        assert_eq!(saved_region_position("r.-13.42.pump", "pump"), Some(Vector2::new(-13, 42)));
-        assert_eq!(saved_region_position("r.0.0.mca", "mca"), Some(Vector2::new(0, 0)));
-        assert_eq!(saved_region_position("r.0.-1.linear", "linear"), Some(Vector2::new(0, -1)));
-        for name in ["r.0.0.mca", "r.0.0.pump.tmp", "r.+1.0.pump", "r.01.0.pump", "r.58595.0.pump", "../r.0.0.pump", "r.0.0.PUMP"] {
+        assert_eq!(
+            saved_region_position("r.-13.42.pump", "pump"),
+            Some(Vector2::new(-13, 42))
+        );
+        assert_eq!(
+            saved_region_position("r.0.0.mca", "mca"),
+            Some(Vector2::new(0, 0))
+        );
+        assert_eq!(
+            saved_region_position("r.0.-1.linear", "linear"),
+            Some(Vector2::new(0, -1))
+        );
+        for name in [
+            "r.0.0.mca",
+            "r.0.0.pump.tmp",
+            "r.+1.0.pump",
+            "r.01.0.pump",
+            "r.58595.0.pump",
+            "../r.0.0.pump",
+            "r.0.0.PUMP",
+        ] {
             assert!(saved_region_position(name, "pump").is_none(), "{name}");
         }
     }
@@ -79,6 +102,12 @@ mod saved_region_inventory_tests {
 
 pub type SyncChunk = Arc<ChunkData>;
 pub type SyncEntityChunk = Arc<ChunkEntityData>;
+
+/// Flushes world-owned chunk state (such as live block entities) into `chunk`
+/// immediately before it is persisted or unloaded.
+pub trait ChunkSaveHook: Send + Sync {
+    fn before_chunk_save(&self, chunk: &ChunkData, unloading: bool);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedChunkChange {
@@ -102,6 +131,7 @@ pub type EntitySaver = LevelFileIO<ChunkEntityData>;
 pub struct Level {
     pub seed: Seed,
     pub world_portal: ArcSwap<Option<Arc<dyn WorldPortalExt>>>,
+    pub chunk_save_hook: ArcSwap<Option<Weak<dyn ChunkSaveHook>>>,
     pub level_folder: Arc<LevelFolder>,
     pub lighting_config: LightingEngineConfig,
 
@@ -196,6 +226,7 @@ impl Level {
         dimension: Dimension,
         generator: Option<&Generator>,
     ) -> Arc<Self> {
+        crate::chunk::io::init_io_pool(level_config.chunk_io_threads);
         let (namespace, name) = match dimension.minecraft_name.split_once(':') {
             Some((ns, n)) => (ns, n),
             None => ("minecraft", dimension.minecraft_name),
@@ -271,8 +302,6 @@ impl Level {
             }
         }
 
-        let dim_min_y = dimension.min_y;
-        let dim_height = dimension.height;
         let seed = Seed(seed as u64);
         let world_gen: Arc<WorldGenerator> = Arc::from(get_world_gen_with_all_settings(
             seed,
@@ -339,10 +368,11 @@ impl Level {
         let level_ref = Arc::new(Self {
             seed,
             world_portal: ArcSwap::new(Arc::new(None)),
+            chunk_save_hook: ArcSwap::new(Arc::new(None)),
             world_gen: ArcSwap::new(world_gen),
             level_folder,
             lighting_config: level_config.lighting,
-            light_engine: DynamicLightEngine::new(dim_min_y, dim_min_y + dim_height),
+            light_engine: DynamicLightEngine::new(),
             chunk_saver,
             entity_saver,
             schedule_tick_counts: AtomicU64::new(0),
@@ -380,6 +410,14 @@ impl Level {
         );
 
         level_ref
+    }
+
+    pub(crate) fn chunk_save_hook(&self) -> Option<Arc<dyn ChunkSaveHook>> {
+        self.chunk_save_hook
+            .load()
+            .as_ref()
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) {
@@ -493,6 +531,12 @@ impl Level {
 
         self.write_entity_chunks(chunks_to_write).await;
 
+        self.flush_all_regions().await;
+    }
+
+    /// Syncs block and entity region files and closes those with no pending I/O.
+    pub async fn flush_all_regions(&self) {
+        let world_id = self.level_folder.root_folder.display();
         info!("Flushing chunk data to disk for {}...", world_id);
         self.chunk_saver.flush_all().await;
         info!("Flushing entity data to disk for {}...", world_id);
@@ -800,10 +844,22 @@ impl Level {
             };
             for entry in entries {
                 let entry = entry.map_err(ChunkReadingError::IoError)?;
-                if !entry.file_type().map_err(ChunkReadingError::IoError)?.is_file() { continue; }
-                if let Some(region) = entry.file_name().to_str().and_then(|name| saved_region_position(name, extension)) {
+                if !entry
+                    .file_type()
+                    .map_err(ChunkReadingError::IoError)?
+                    .is_file()
+                {
+                    continue;
+                }
+                if let Some(region) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| saved_region_position(name, extension))
+                {
                     if regions.len() >= 65_536 {
-                        return Err(ChunkReadingError::IoError(std::io::Error::other("saved region inventory exceeds limit")));
+                        return Err(ChunkReadingError::IoError(std::io::Error::other(
+                            "saved region inventory exceeds limit",
+                        )));
                     }
                     regions.push(region);
                 }
@@ -811,35 +867,60 @@ impl Level {
             regions.sort_unstable_by_key(|pos| (pos.x, pos.y));
             regions.dedup();
             Ok(regions)
-        }).await.map_err(|err| ChunkReadingError::IoError(std::io::Error::other(err)))?
+        })
+        .await
+        .map_err(|err| ChunkReadingError::IoError(std::io::Error::other(err)))?
     }
 
     /// Existing chunk slots (0..1024), including pending saves in an existing region.
-    pub async fn list_saved_chunk_slots(&self, region: Vector2<i32>) -> Result<Vec<u16>, ChunkReadingError> {
-        if !valid_saved_region(region) { return Err(ChunkReadingError::RegionIsInvalid); }
-        self.chunk_saver.saved_slots(&self.level_folder, region).await
+    pub async fn list_saved_chunk_slots(
+        &self,
+        region: Vector2<i32>,
+    ) -> Result<Vec<u16>, ChunkReadingError> {
+        if !valid_saved_region(region) {
+            return Err(ChunkReadingError::RegionIsInvalid);
+        }
+        self.chunk_saver
+            .saved_slots(&self.level_folder, region)
+            .await
     }
 
     /// Read an independent chunk from storage without generating terrain, adding tickets,
-    /// or inserting it into loaded_chunks. Pending saves may be newer than the disk file.
-    pub async fn read_saved_chunk_nbt(&self, pos: Vector2<i32>) -> Result<Option<bytes::Bytes>, ChunkReadingError> {
+    /// or inserting it into `loaded_chunks`. Pending saves may be newer than the disk file.
+    pub async fn read_saved_chunk_nbt(
+        &self,
+        pos: Vector2<i32>,
+    ) -> Result<Option<bytes::Bytes>, ChunkReadingError> {
         let region = Vector2::new(pos.x.div_euclid(32), pos.y.div_euclid(32));
-        if !valid_saved_region(region) { return Err(ChunkReadingError::RegionIsInvalid); }
+        if !valid_saved_region(region) {
+            return Err(ChunkReadingError::RegionIsInvalid);
+        }
         self.chunk_saver.saved_nbt(&self.level_folder, pos).await
     }
 
-    pub async fn read_saved_chunk(&self, pos: Vector2<i32>) -> Result<Option<SyncChunk>, ChunkReadingError> {
+    pub async fn read_saved_chunk(
+        &self,
+        pos: Vector2<i32>,
+    ) -> Result<Option<SyncChunk>, ChunkReadingError> {
         let region = Vector2::new(pos.x.div_euclid(32), pos.y.div_euclid(32));
-        if !valid_saved_region(region) { return Err(ChunkReadingError::RegionIsInvalid); }
+        if !valid_saved_region(region) {
+            return Err(ChunkReadingError::RegionIsInvalid);
+        }
         let slot = (pos.y.rem_euclid(32) * 32 + pos.x.rem_euclid(32)) as u16;
-        if !self.list_saved_chunk_slots(region).await?.contains(&slot) { return Ok(None); }
+        if !self.list_saved_chunk_slots(region).await?.contains(&slot) {
+            return Ok(None);
+        }
         let (tx, mut rx) = mpsc::channel(1);
-        self.chunk_saver.fetch_chunks(&self.level_folder, &[pos], tx).await;
+        self.chunk_saver
+            .fetch_chunks(&self.level_folder, &[pos], tx)
+            .await;
         match rx.recv().await {
             Some(LoadedData::Loaded(chunk)) => Ok(Some(chunk)),
             Some(LoadedData::Missing(_)) => Ok(None),
             Some(LoadedData::Error((_, err))) => Err(err),
-            None => Err(ChunkReadingError::IoError(std::io::Error::other("saved chunk read returned no result"))),
+            None => Err(ChunkReadingError::IoError(std::io::Error::other(
+                "saved chunk read returned no result",
+            ))),
         }
     }
 
@@ -1029,6 +1110,11 @@ impl Level {
                 })
             }
         }
+    }
+
+    #[must_use]
+    pub fn biome_zoom_seed(&self) -> i64 {
+        crate::biome::hash_seed(self.seed.0)
     }
 
     pub fn get_block_state(&self, position: &BlockPos) -> BlockStateId {

@@ -3,7 +3,13 @@
 //! Enable the `saved-world` Cargo feature and request `world.saved.read` in
 //! plugin metadata. The server administrator must explicitly grant it to the plugin.
 //! Calls do not load or generate terrain. NBT can contain block entity data.
-#[allow(missing_docs)]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs
+)]
 mod bindings {
     wit_bindgen::generate!({
         path: "../pumpkin-plugin-wit/saved-world",
@@ -20,11 +26,23 @@ pub fn list_regions(world_id: &str, dimension: &str) -> Result<Vec<RegionPositio
 }
 
 /// List existing slots (0..1024, X fastest) in a saved region.
-pub fn list_chunk_slots(world_id: &str, dimension: &str, region_x: i32, region_z: i32) -> Result<Vec<u16>, ReadError> {
-    bindings::pumpkin::saved_world::storage::list_chunk_slots(world_id, dimension, region_x, region_z)
+pub fn list_chunk_slots(
+    world_id: &str,
+    dimension: &str,
+    region_x: i32,
+    region_z: i32,
+) -> Result<Vec<u16>, ReadError> {
+    bindings::pumpkin::saved_world::storage::list_chunk_slots(
+        world_id, dimension, region_x, region_z,
+    )
 }
 
 /// Read an independent, uncompressed Java NBT snapshot, or None if absent.
-pub fn read_chunk_nbt(world_id: &str, dimension: &str, chunk_x: i32, chunk_z: i32) -> Result<Option<Vec<u8>>, ReadError> {
+pub fn read_chunk_nbt(
+    world_id: &str,
+    dimension: &str,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> Result<Option<Vec<u8>>, ReadError> {
     bindings::pumpkin::saved_world::storage::read_chunk_nbt(world_id, dimension, chunk_x, chunk_z)
 }

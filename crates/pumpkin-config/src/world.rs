@@ -27,6 +27,11 @@ pub struct LevelConfig {
     #[serde(default)]
     #[toml(default = Self::default().entity_islands)]
     pub entity_islands: EntityIslandsConfig,
+    /// Threads that read and write region files; 0 picks the core count, at least 16.
+    /// Raise it for storage with high latency, such as network volumes.
+    #[serde(default)]
+    #[toml(default = Self::default().chunk_io_threads)]
+    pub chunk_io_threads: usize,
     // TODO: More options
 }
 
@@ -52,7 +57,12 @@ pub struct WorldBorderConfig {
 
 impl Default for WorldBorderConfig {
     fn default() -> Self {
-        Self { override_on_start: false, center_x: 0, center_z: 0, diameter: 59_999_968 }
+        Self {
+            override_on_start: false,
+            center_x: 0,
+            center_z: 0,
+            diameter: 59_999_968,
+        }
     }
 }
 
@@ -120,6 +130,7 @@ impl Default for LevelConfig {
             lighting: LightingEngineConfig::default(),
             autosave_ticks: default_autosave_ticks(),
             entity_islands: EntityIslandsConfig::default(),
+            chunk_io_threads: 0,
         }
     }
 }

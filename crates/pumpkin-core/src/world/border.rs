@@ -37,22 +37,34 @@ struct SavedBorder {
 
 impl SavedBorder {
     fn valid(&self) -> bool {
-        self.center_x.is_finite() && self.center_x.abs() <= 29_999_984.0
-            && self.center_z.is_finite() && self.center_z.abs() <= 29_999_984.0
-            && self.diameter.is_finite() && (0.0..=59_999_970.0).contains(&self.diameter)
-            && self.warning_blocks >= 0 && self.warning_time >= 0
-            && self.damage_per_block.is_finite() && self.damage_per_block >= 0.0
-            && self.buffer.is_finite() && self.buffer >= 0.0
+        self.center_x.is_finite()
+            && self.center_x.abs() <= 29_999_984.0
+            && self.center_z.is_finite()
+            && self.center_z.abs() <= 29_999_984.0
+            && self.diameter.is_finite()
+            && (0.0..=59_999_970.0).contains(&self.diameter)
+            && self.warning_blocks >= 0
+            && self.warning_time >= 0
+            && self.damage_per_block.is_finite()
+            && self.damage_per_block >= 0.0
+            && self.buffer.is_finite()
+            && self.buffer >= 0.0
     }
 }
 
 impl Worldborder {
     /// Restore a per-dimension border, or use the configured startup defaults.
-    pub(super) fn restore(folder: &std::path::Path, cfg: pumpkin_config::world::WorldBorderConfig) -> Self {
+    pub(super) fn restore(
+        folder: &std::path::Path,
+        cfg: pumpkin_config::world::WorldBorderConfig,
+    ) -> Self {
         let mut border = Self::new(
             f64::from(cfg.center_x.clamp(-29_999_984, 29_999_984)),
             f64::from(cfg.center_z.clamp(-29_999_984, 29_999_984)),
-            f64::from(cfg.diameter.min(59_999_970)), 0, 5, 300,
+            f64::from(cfg.diameter.min(59_999_970)),
+            0,
+            5,
+            300,
         );
         let path = folder.join("pumpkin_world_border.json");
         match std::fs::read(&path) {
@@ -71,20 +83,29 @@ impl Worldborder {
                 }
                 _ => tracing::warn!("Invalid saved world border at {}", path.display()),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!("Cannot read world border {}: {e}", path.display()),
         }
         border
     }
 
     /// Write under the caller's border mutex, atomically replacing the sidecar.
-    pub(super) fn persist(&self, folder: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    pub(super) fn persist(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let saved = SavedBorder {
-            center_x: self.center_x, center_z: self.center_z, diameter: self.new_diameter,
-            warning_blocks: self.warning_blocks, warning_time: self.warning_time,
-            damage_per_block: self.damage_per_block, buffer: self.buffer,
+            center_x: self.center_x,
+            center_z: self.center_z,
+            diameter: self.new_diameter,
+            warning_blocks: self.warning_blocks,
+            warning_time: self.warning_time,
+            damage_per_block: self.damage_per_block,
+            buffer: self.buffer,
         };
-        if !saved.valid() { return Err("Invalid world border state".into()); }
+        if !saved.valid() {
+            return Err("Invalid world border state".into());
+        }
         std::fs::create_dir_all(folder)?;
         let path = folder.join("pumpkin_world_border.json");
         let tmp = folder.join("pumpkin_world_border.json.tmp");
@@ -94,7 +115,7 @@ impl Worldborder {
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-        }
+        };
         std::fs::rename(tmp, path)?;
         Ok(())
     }
@@ -104,7 +125,6 @@ impl Worldborder {
             tracing::warn!("Failed to save world border: {e}");
         }
     }
-
 
     #[must_use]
     pub const fn new(
@@ -284,6 +304,34 @@ impl Worldborder {
         self.is_within_bounds(x, z, 0.0)
     }
 
+    #[must_use]
+    pub fn distance_to_border(&self, x: f64, z: f64) -> f64 {
+        let half = self.new_diameter / 2.0;
+        let from_west = x - (self.center_x - half);
+        let from_east = (self.center_x + half) - x;
+        let from_north = z - (self.center_z - half);
+        let from_south = (self.center_z + half) - z;
+        from_west.min(from_east).min(from_north).min(from_south)
+    }
+
+    #[must_use]
+    pub fn no_border_collision(&self, x: f64, z: f64, bounding_box: &BoundingBox) -> bool {
+        let half = self.new_diameter / 2.0;
+        let x_size = bounding_box.max.x - bounding_box.min.x;
+        let z_size = bounding_box.max.z - bounding_box.min.z;
+        let margin = x_size.abs().max(z_size.abs()).max(1.0);
+        let is_inside_close_to_border = self.distance_to_border(x, z) < margin * 2.0
+            && x >= self.center_x - half - margin
+            && x < self.center_x + half + margin
+            && z >= self.center_z - half - margin
+            && z < self.center_z + half + margin;
+        !is_inside_close_to_border
+            || (bounding_box.min.x >= self.center_x - half
+                && bounding_box.max.x <= self.center_x + half
+                && bounding_box.min.z >= self.center_z - half
+                && bounding_box.max.z <= self.center_z + half)
+    }
+
     /// Vanilla `WorldBorder.isWithinBounds(AABB)`: checks half-open `[min, max)` border bounds.
     #[must_use]
     pub fn is_within_bounds_aabb(&self, bounding_box: &BoundingBox) -> bool {
@@ -398,10 +446,18 @@ mod world_border_persistence_tests {
     use super::*;
     #[test]
     fn saved_border_and_startup_override() {
-        let dir = std::env::temp_dir().join(format!("pumpkin-border-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_nanos()));
-        let mut cfg = pumpkin_config::world::WorldBorderConfig::default();
-        cfg.diameter = 10000;
+        let dir = std::env::temp_dir().join(format!(
+            "pumpkin-border-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let mut cfg = pumpkin_config::world::WorldBorderConfig {
+            diameter: 10000,
+            ..Default::default()
+        };
         let mut border = Worldborder::restore(&dir, cfg);
         assert_eq!(border.new_diameter, 10000.0);
         border.center_x = -42.5;
@@ -409,10 +465,16 @@ mod world_border_persistence_tests {
         border.new_diameter = 8000.0;
         border.persist(&dir).expect("save");
         let restored = Worldborder::restore(&dir, cfg);
-        assert_eq!((restored.center_x, restored.center_z, restored.new_diameter), (-42.5, 17.25, 8000.0));
+        assert_eq!(
+            (restored.center_x, restored.center_z, restored.new_diameter),
+            (-42.5, 17.25, 8000.0)
+        );
         cfg.override_on_start = true;
         let forced = Worldborder::restore(&dir, cfg);
-        assert_eq!((forced.center_x, forced.center_z, forced.new_diameter), (0.0, 0.0, 10000.0));
+        assert_eq!(
+            (forced.center_x, forced.center_z, forced.new_diameter),
+            (0.0, 0.0, 10000.0)
+        );
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 }

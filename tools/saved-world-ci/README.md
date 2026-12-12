@@ -8,7 +8,8 @@ not replace the manual saved-chunk NBT and legacy-plugin tests on a real world.
 ## First run
 
 1. Push this workflow to `feature/saved-world-api`. The push runs tests and
-   builds only; it cannot publish or change the remote branch.
+   builds; after a successful build it publishes the tested commit and promotes
+   both maintained branches.
 2. In Actions > Saved World Linux releases > Run workflow, select
    `feature/saved-world-api`, leave `sync_upstream` off, and enable `publish`
    only after reviewing the initial build and smoke-test results.
@@ -18,11 +19,18 @@ not replace the manual saved-chunk NBT and legacy-plugin tests on a real world.
 
 ## Automatic upstream maintenance
 
-The scheduled workflow must exist on the repository default branch. For this
-fork, set `feature/saved-world-api` as the default branch in GitHub Settings.
-The schedule merges the official upstream **nightly tag**, not arbitrary master
-commits, into a local candidate. A merge conflict or test failure stops the
-pipeline before changing the maintained branch or latest release.
+The scheduled workflow must exist on the repository default branch. In this
+fork `master` stays the default branch so GitHub uses the current workflow
+definition, while development and upstream candidates start from
+`feature/saved-world-api`. The schedule merges the official upstream **nightly
+tag**, not arbitrary master commits, into a local candidate. A merge conflict
+or test failure stops the pipeline before changing either maintained branch or
+the latest release.
+
+When publication is enabled and all tests pass, the workflow atomically moves
+`feature/saved-world-api` and `master` to the exact tested candidate commit.
+For that fast-forward promotion to remain possible, direct commits to `master`
+must be merged back into `feature/saved-world-api` and tested before release.
 
 By default, scheduled runs test only. After the staged AMP test succeeds, set
 Actions repository variable `PUMPKIN_AUTO_PUBLISH` to `true` to allow scheduled

@@ -159,7 +159,7 @@ jobs:
           rustup target add wasm32-wasip2
           cargo test --release --locked -p pumpkin-world saved_region_inventory_tests | tee /tmp/storage-tests.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' /tmp/storage-tests.log
-          cargo test --release --locked -p pumpkin-wasm-host-v0_1 saved_world | tee /tmp/host-tests.log
+          cargo test --release --locked -p pumpkin-wasm-host saved_world | tee /tmp/host-tests.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' /tmp/host-tests.log
           cargo check --locked -p pumpkin-plugin-api --target wasm32-wasip2
           cargo check --locked -p pumpkin-plugin-api --target wasm32-wasip2 --features saved-world
@@ -226,15 +226,27 @@ jobs:
           fi
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           git merge-base --is-ancestor "$BASE" "$CANDIDATE"
-          remote=$(git ls-remote origin refs/heads/feature/saved-world-api | cut -f1)
-          if [[ "$remote" != "$BASE" ]]; then
-            echo 'Branch advanced; refusing to publish stale candidate.'
+          feature_remote=$(git ls-remote origin refs/heads/feature/saved-world-api | cut -f1)
+          if [[ "$feature_remote" != "$BASE" ]]; then
+            echo 'Feature branch advanced; refusing to publish stale candidate.'
             exit 0
           fi
-          # Never force push the maintained branch or replace a published release.
-          git push origin "$CANDIDATE:refs/heads/feature/saved-world-api"
+          master_remote=$(git ls-remote origin refs/heads/master | cut -f1)
+          if [[ -z "$master_remote" ]]; then
+            echo 'master does not exist; refusing to publish without the promotion target.'
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$master_remote" "$CANDIDATE"; then
+            echo 'master has commits outside the tested feature lineage; merge it into feature/saved-world-api and test again.'
+            exit 1
+          fi
+          # Never force push either maintained branch or replace a published release.
+          # Both branches move atomically to the exact commit that passed the tests.
+          git push --atomic origin \
+            "$CANDIDATE:refs/heads/feature/saved-world-api" \
+            "$CANDIDATE:refs/heads/master"
           (cd dist && sha256sum pumpkin-X64-Linux pumpkin-ARM64-Linux > checksums.sha256)
-          printf 'Source commit: %s\nUpstream nightly: %s\nBuilt on Debian 12 (GLIBC 2.36).\nTests: storage, host, SDK and empty-world WASM permission smoke test on both architectures.\n' "$CANDIDATE" "$(cat ci-source/upstream)" > release-notes.md
+          printf 'Source commit: %s\nUpstream nightly: %s\nBuilt on Debian 12 (GLIBC 2.36).\nTests: storage, host, SDK and empty-world WASM permission smoke test on both architectures. master is promoted to the same tested commit.\n' "$CANDIDATE" "$(cat ci-source/upstream)" > release-notes.md
           existing=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)
           if [[ "$existing" == false ]]; then
             echo 'Release already published; refusing to overwrite assets.'

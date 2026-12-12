@@ -6,12 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
-
 
 PACKAGE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -57,6 +56,7 @@ RUST_CI_IGNORED_FILES = {
     ".github/workflows/docker.yml",
     ".github/workflows/nightly.yml",
     ".github/workflows/release.yml",
+    ".github/workflows/saved-world-release.yml",
     ".github/workflows/sync-wit.yml",
     ".github/workflows/typos.yml",
     ".dockerignore",
@@ -84,9 +84,7 @@ WIT_ROOT = Path("crates/pumpkin-plugin-wit")
 # Crates that generate Rust bindings from the WIT files; their dependents follow from the closure.
 WIT_CONSUMER_PACKAGES = {
     "pumpkin-plugin-api",
-    "pumpkin-plugin-api-v0_2",
-    "pumpkin-wasm-host-v0_1",
-    "pumpkin-wasm-host-v0_2",
+    "pumpkin-wasm-host",
 }
 
 
