@@ -134,7 +134,7 @@ jobs:
         id: cargo-cache-key
         run: |
           set -euo pipefail
-          rustup target add wasm32-wasip2
+          rustup target add wasm32-wasip3
           echo "cargo_home=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
           echo "toolchain=$(rustc -vV | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "flags=$(printf '%s\n' "$CARGO_PROFILE_RELEASE_LTO" "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" "${RUSTFLAGS:-}" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -156,21 +156,21 @@ jobs:
         run: |
           set -o pipefail
           rustc --version
-          rustup target add wasm32-wasip2
+          rustup target add wasm32-wasip3
           cargo test --release --locked -p pumpkin-world saved_region_inventory_tests | tee /tmp/storage-tests.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' /tmp/storage-tests.log
           cargo test --release --locked -p pumpkin-wasm-host saved_world | tee /tmp/host-tests.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' /tmp/host-tests.log
-          cargo check --locked -p pumpkin-plugin-api --target wasm32-wasip2
-          cargo check --locked -p pumpkin-plugin-api --target wasm32-wasip2 --features saved-world
-          cargo build --release --locked --manifest-path tools/saved-world-probe/Cargo.toml --target wasm32-wasip2
+          cargo check --locked -p pumpkin-plugin-api --target wasm32-wasip3
+          cargo check --locked -p pumpkin-plugin-api --target wasm32-wasip3 --features saved-world
+          cargo build --release --locked --manifest-path tools/saved-world-probe/Cargo.toml --target wasm32-wasip3
       - name: Build server and test actual WASM loading
         env:
           ASSET: ${{ matrix.asset }}
           MACHINE: ${{ matrix.machine }}
         run: |
           cargo build --release --locked -p pumpkin
-          python3 tools/saved-world-ci/smoke.py target/release/pumpkin tools/saved-world-probe/target/wasm32-wasip2/release/saved_world_probe.wasm
+          python3 tools/saved-world-ci/smoke.py target/release/pumpkin tools/saved-world-probe/target/wasm32-wasip3/release/saved_world_probe.wasm
           mkdir -p dist
           install -m 755 target/release/pumpkin "dist/$ASSET"
           readelf -h "dist/$ASSET" | grep -F "$MACHINE"

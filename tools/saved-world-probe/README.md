@@ -7,14 +7,14 @@ The probe has no HTTP service, filesystem permissions, world writes, or chunk ti
 Build from repository root:
 
 ```sh
-rustup target add wasm32-wasip2
-cargo check -p pumpkin-plugin-api --target wasm32-wasip2
-cargo check -p pumpkin-plugin-api --target wasm32-wasip2 --features saved-world
-cargo build --manifest-path tools/saved-world-probe/Cargo.toml --target wasm32-wasip2 --release
+rustup target add wasm32-wasip3
+cargo check -p pumpkin-plugin-api --target wasm32-wasip3
+cargo check -p pumpkin-plugin-api --target wasm32-wasip3 --features saved-world
+cargo build --manifest-path tools/saved-world-probe/Cargo.toml --target wasm32-wasip3 --release
 ```
 
 On an isolated test server with the patched host, copy
-`tools/saved-world-probe/target/wasm32-wasip2/release/saved_world_probe.wasm`
+`tools/saved-world-probe/target/wasm32-wasip3/release/saved_world_probe.wasm`
 into `plugins/`. Do not deploy to the production world yet.
 
 First omit the explicit per-plugin grant (allow plugin loading if prompted).
