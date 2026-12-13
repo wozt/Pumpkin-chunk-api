@@ -691,7 +691,15 @@ impl Server {
     }
 
     pub fn save_world_info(&self) -> Result<(), WorldInfoError> {
-        let level_data = self.level_info.load();
+        let mut level_data = (**self.level_info.load()).clone();
+        if let Some(world) = self
+            .worlds
+            .load()
+            .iter()
+            .find(|world| world.dimension == Dimension::OVERWORLD)
+        {
+            level_data.day_time = world.get_time_of_day();
+        }
         self.world_info_writer
             .write_world_info(&level_data, &self.basic_config.get_world_path())
     }
@@ -1090,6 +1098,8 @@ impl Server {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove_player(player);
+        // Break the Arc cycle between the player and its client.
+        player.client.clear_player();
     }
 
     /// Adds player to `world` unless shutdown already closed admission.
@@ -1130,13 +1140,7 @@ impl Server {
         for world in self.worlds.load().iter() {
             world.shutdown().await;
         }
-        let level_data = self.level_info.load();
-        // then lets save the world info
-
-        if let Err(err) = self
-            .world_info_writer
-            .write_world_info(&level_data, &self.basic_config.get_world_path())
-        {
+        if let Err(err) = self.save_world_info() {
             error!("Failed to save level.dat: {err}");
         }
         info!("Completed worlds");
@@ -1742,6 +1746,36 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         },
     };
+
+    #[tokio::test]
+    async fn disconnect_releases_player_and_inventory() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support::{java_sound_recipient, server};
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server
+            .worlds
+            .load()
+            .first()
+            .cloned()
+            .ok_or("missing overworld")?;
+        let (player, _peer) = java_sound_recipient(&server, &world, "disconnect")?;
+        player
+            .screen_handler_sync_handler
+            .store_player(player.clone());
+        let weak = Arc::downgrade(&player);
+        let client = player.client.java().ok_or("expected Java client")?;
+        client.close();
+        client.await_tasks().await;
+        player.remove().await;
+        server.remove_player(&player);
+        drop(player);
+        assert!(weak.upgrade().is_none());
+        for world in server.worlds.load().iter() {
+            world.shutdown().await;
+        }
+        Ok(())
+    }
 
     struct ReopenRegionOnUnload {
         pos: Vector2<i32>,
